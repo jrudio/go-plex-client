@@ -6,6 +6,7 @@ import (
 	"net/http"
 	"net/url"
 	"os"
+	"sync"
 	"time"
 
 	"github.com/gorilla/websocket"
@@ -199,6 +200,13 @@ func (e *NotificationEvents) OnProgress(fn func(n NotificationContainer)) {
 	e.events["progress"] = fn
 }
 
+// notificationPingInterval is how often SubscribeToNotifications sends a
+// websocket ping to keep the connection alive. A variable so tests can shorten it.
+var notificationPingInterval = 30 * time.Second
+
+// notificationWriteWait bounds how long a control frame write may block.
+const notificationWriteWait = 5 * time.Second
+
 // SubscribeToNotifications connects to your server via websockets listening for events
 func (p *Plex) SubscribeToNotifications(events *NotificationEvents, interrupt <-chan os.Signal, fn func(error)) {
 	plexURL, err := url.Parse(p.URL)
@@ -228,6 +236,13 @@ func (p *Plex) SubscribeToNotifications(events *NotificationEvents, interrupt <-
 
 	done := make(chan struct{})
 
+	// Both the reader and the writer below can hit the same broken connection;
+	// report only the first error so fn is called once.
+	var errOnce sync.Once
+	reportErr := func(err error) {
+		errOnce.Do(func() { fn(err) })
+	}
+
 	go func() {
 		defer c.Close()
 		defer close(done)
@@ -237,7 +252,7 @@ func (p *Plex) SubscribeToNotifications(events *NotificationEvents, interrupt <-
 
 			if err != nil {
 				fmt.Println("read:", err)
-				fn(err)
+				reportErr(err)
 				return
 			}
 
@@ -262,16 +277,18 @@ func (p *Plex) SubscribeToNotifications(events *NotificationEvents, interrupt <-
 		}
 	}()
 
-	ticker := time.NewTicker(time.Second)
+	// Keepalive: a ping control frame. Plex Media Server logs a WARN for every
+	// data frame a client sends on this endpoint, so nothing else is written.
+	ticker := time.NewTicker(notificationPingInterval)
 	defer ticker.Stop()
 
 	for {
 		select {
-		case t := <-ticker.C:
-			err := c.WriteMessage(websocket.TextMessage, []byte(t.String()))
-
-			if err != nil {
-				fn(err)
+		case <-ticker.C:
+			if err := c.WriteControl(websocket.PingMessage, nil, time.Now().Add(notificationWriteWait)); err != nil {
+				reportErr(err)
+				c.Close()
+				return
 			}
 		case <-interrupt:
 			fmt.Println("interrupt")
@@ -279,7 +296,7 @@ func (p *Plex) SubscribeToNotifications(events *NotificationEvents, interrupt <-
 
 			if err != nil {
 				fmt.Println("write close:", err)
-				fn(err)
+				reportErr(err)
 			}
 
 			select {
